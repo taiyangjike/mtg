@@ -121,8 +121,30 @@ func utlsDialTLSContext(ctx context.Context, network, addr string) (net.Conn, er
 		return nil, err
 	}
 
-	// 创建 uTLS 客户端连接（模拟浏览器）
-	uconn := utls.UClient(tcpConn, &utls.Config{ServerName: host}, utls.Hello360_7_5)
+	// 创建 uTLS 客户端连接（模拟浏览器）。
+	// HelloChrome_Auto 自带 X25519MLKEM768 混合 PQ keyshare；原 Hello360_7_5
+	// 只支持 P-256/P-384/P-521 且是 TLS 1.2 时代预设，无法协商后量子密钥交换。
+	// NextProtos 单独不够：预设的 ClientHelloSpec 自带 ALPN 扩展会覆盖它，
+	// 因此还要在 BuildHandshakeState 之后把 ALPN 扩展替换成仅 http/1.1。
+	cfg := &utls.Config{
+		ServerName: host,
+		NextProtos: []string{"http/1.1"},
+	}
+	uconn := utls.UClient(tcpConn, cfg, utls.HelloChrome_Auto)
+
+	// BuildHandshakeState 是官方提供的"构建后检查/修改 ClientHello"入口，
+	// Handshake 内部再次调用时不会重新套用预设，改过的 Extensions 会重新 marshal。
+	if err := uconn.BuildHandshakeState(); err != nil {
+		tcpConn.Close()
+		return nil, fmt.Errorf("构建 ClientHello 失败: %w", err)
+	}
+	// 用新对象替换而非修改原对象字段：预设扩展是包级共享状态，
+	// 原地改会污染本进程后续所有连接的 ClientHello。
+	for i, ext := range uconn.Extensions {
+		if _, ok := ext.(*utls.ALPNExtension); ok {
+			uconn.Extensions[i] = &utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}}
+		}
+	}
 
 	// 设置超时，避免一直等待
 	if dl, ok := ctx.Deadline(); ok {
@@ -134,6 +156,13 @@ func utlsDialTLSContext(ctx context.Context, network, addr string) (net.Conn, er
 		//Debug(err)
 		tcpConn.Close()
 		return nil, err
+	}
+
+	// 兜底校验：万一将来换了 utls 版本/预设，别再退化成难以定位的
+	// "malformed HTTP response"，直接给出可判断的错误。
+	if np := uconn.ConnectionState().NegotiatedProtocol; np != "" && np != "http/1.1" {
+		tcpConn.Close()
+		return nil, fmt.Errorf("TLS 协商出 %q，WebSocket 握手需要 http/1.1（请检查 wss 服务端是否强制 HTTP/2）", np)
 	}
 
 	// 握手后清除超时设置
