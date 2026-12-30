@@ -32,14 +32,28 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -y --no-install-recommends build-essential coreutils wget tar zip dos2unix
+        sudo apt-get install -y --no-install-recommends build-essential coreutils gnu-coreutils wget tar zip dos2unix
 
-    - name: Verify GNU install
+    - name: Prepare GNU install for SDK
       run: |
-        # OpenWrt SDK 的 prereq 检查要求 install 是 GNU coreutils 版本
-        sudo apt-get install -y --reinstall coreutils
+        # Ubuntu 25.10+ 默认把 coreutils 换成 Rust 版 uutils，
+        # install --version 输出 "install (uutils coreutils) ..." 不含 GNU 字样；
+        # 而 OpenWrt 23.05 SDK 的 prereq 硬要求 install --version | grep GNU。
+        # gnu-coreutils 提供带 gnu 前缀的 GNU 版 /usr/bin/gnuinstall。
+        sudo apt-get install -y --no-install-recommends gnu-coreutils
+        test -x /usr/bin/gnuinstall || { echo 'gnuinstall 缺失'; exit 1; }
+        sudo ln -sf /usr/bin/gnuinstall /usr/local/bin/ginstall
+        sudo ln -sf /usr/bin/gnuinstall /usr/local/bin/install
         install --version | grep GNU || { echo 'GNU install 不可用'; exit 1; }
-        command -v install
+        ginstall --version | grep GNU || { echo 'ginstall 非 GNU 版'; exit 1; }
+        # 走一遍 SDK 打包会用到的全部 install 模式，确认功能可用
+        t=$(mktemp -d)
+        install -d -m0755 "$t/a"
+        install -m0600 /dev/null "$t/a/f"
+        install -m0755 /dev/null "$t/a/g"
+        test -f "$t/a/f" && test -f "$t/a/g"
+        rm -rf "$t"
+        command -v install; command -v ginstall
 
     - name: Build Linux amd64 binary
       run: |
@@ -85,9 +99,9 @@ jobs:
         mkdir -p staging_dir/host/bin
         ln -sf "$(command -v install)" staging_dir/host/bin/install
         touch staging_dir/host/.prereq-build
-        export PATH=/usr/bin:$PATH
-        make FORCE=1 ORIG_PATH="/usr/bin:$PATH" defconfig
-        make FORCE=1 ORIG_PATH="/usr/bin:$PATH" package/mtg/compile V=s
+        export PATH=/usr/local/bin:$PATH
+        make FORCE=1 ORIG_PATH="/usr/local/bin:$PATH" defconfig
+        make FORCE=1 ORIG_PATH="/usr/local/bin:$PATH" package/mtg/compile V=s
 
     - name: Collect artifacts
       run: |
