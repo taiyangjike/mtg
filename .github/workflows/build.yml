@@ -5,6 +5,14 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: '手动运行时的 ipk 版本号，如 1.0.2'
+        required: false
+        default: '1.0.0'
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -12,32 +20,45 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.23'
+        go-version: '1.24'
         check-latest: true
+        cache: true
 
     - name: Install dependencies
       run: |
-        sudo apt update
-        sudo apt install -y build-essential golang wget tar zip dos2unix
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends build-essential wget tar zip dos2unix
 
     - name: Build Linux amd64 binary
       run: |
-        mkdir -p build
-        GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o build/mtg .
+        mkdir -p build dist
+        CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+          go build -trimpath -ldflags="-s -w" -o build/mtg .
+        test -s build/mtg
+        file build/mtg
 
     - name: Inject version from tag
       run: |
-        VERSION=${GITHUB_REF_NAME#v}
+        VERSION="${GITHUB_REF_NAME#v}"
+        if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+          VERSION="${{ github.event.inputs.version || '1.0.0' }}"
+        fi
+        case "$VERSION" in
+          ''|*[!0-9A-Za-z._-]*) echo "版本号含非法字符: $VERSION"; exit 1 ;;
+        esac
+        echo "PKG_VERSION=${VERSION}" >> "$GITHUB_ENV"
         sed -i "s/^PKG_VERSION:=.*$/PKG_VERSION:=${VERSION}/" openwrt/Makefile
+        grep '^PKG_VERSION' openwrt/Makefile
 
     - name: Prepare OpenWrt SDK
       run: |
-        wget https://downloads.openwrt.org/releases/23.05.3/targets/x86/64/openwrt-sdk-23.05.3-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz
+        wget -q --tries=3 --timeout=30 \
+          https://downloads.openwrt.org/releases/23.05.3/targets/x86/64/openwrt-sdk-23.05.3-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz
         tar -xf openwrt-sdk-23.05.3-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz
         mv openwrt-sdk-23.05.3-x86-64_gcc-12.3.0_musl.Linux-x86_64 openwrt-sdk
 
@@ -54,44 +75,33 @@ jobs:
         make defconfig
         make package/mtg/compile V=s
 
-    - name: Build other binary && Package
+    - name: Collect artifacts
       run: |
-        mkdir -p dist
-
-        # linux x86_64
         cp build/mtg dist/mtg-linux-amd64
         cp config.toml dist/
         tar -czf dist/mtg-linux-amd64.tar.gz -C dist mtg-linux-amd64 config.toml
+        find openwrt-sdk/bin -name 'mtg*.ipk' -print -exec cp {} dist/ \;
+        test -n "$(find dist -name 'mtg*.ipk' -print -quit)" || { echo '未生成 ipk，终止'; exit 1; }
+        ls -lh dist/
 
-        # linux ARM64
-        GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o dist/mtg-linux-arm64 .
-        tar -czf dist/mtg-linux-arm64.tar.gz -C dist mtg-linux-arm64 config.toml
-
-        # macOS x86_64
-        GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -o dist/mtg-macos-amd64 .
-        tar -czf dist/mtg-macos-amd64.tar.gz -C dist mtg-macos-amd64 config.toml
-
-        # macOS ARM64
-        GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o dist/mtg-macos-arm64 .
-        tar -czf dist/mtg-macos-arm64.tar.gz -C dist mtg-macos-arm64 config.toml
-
-        # windows x86_64
-        GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o dist/mtg-windows-amd64.exe .
-        zip -j dist/mtg-windows-amd64.zip dist/mtg-windows-amd64.exe config.toml
-
-        # windows ARM64
-        GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -o dist/mtg-windows-arm64.exe .
-        zip -j dist/mtg-windows-arm64.zip dist/mtg-windows-arm64.exe config.toml
+    - name: Upload artifacts (always)
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: mtg-build
+        path: dist/
+        if-no-files-found: warn
+        retention-days: 14
 
     - name: Upload release
-      uses: softprops/action-gh-release@v1
+      if: github.ref_type == 'tag'
+      uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ github.ref_name }}
         files: |
           dist/*.tar.gz
-          dist/*.zip
-          openwrt-sdk/bin/packages/x86_64/base/mtg*.ipk
-          
+          dist/*.ipk
         body: |
+          自动构建：linux/amd64 二进制与 x86/64 ipk
       env:
-        GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
