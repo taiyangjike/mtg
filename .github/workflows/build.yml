@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '手动运行时的 ipk 版本号，如 1.0.2'
+        description: 'ipk 版本号，如 1.0.2'
         required: false
         default: '1.0.0'
 
@@ -29,41 +29,18 @@ jobs:
         check-latest: true
         cache: true
 
-    - name: Install dependencies
-      run: |
-        sudo apt-get update -qq
-        sudo apt-get install -y --no-install-recommends build-essential coreutils gnu-coreutils wget tar zip dos2unix
-
-    - name: Prepare GNU install for SDK
-      run: |
-        # Ubuntu 25.10+ 默认把 coreutils 换成 Rust 版 uutils，
-        # install --version 输出 "install (uutils coreutils) ..." 不含 GNU 字样；
-        # 而 OpenWrt 23.05 SDK 的 prereq 硬要求 install --version | grep GNU。
-        # gnu-coreutils 提供带 gnu 前缀的 GNU 版 /usr/bin/gnuinstall。
-        sudo apt-get install -y --no-install-recommends gnu-coreutils
-        test -x /usr/bin/gnuinstall || { echo 'gnuinstall 缺失'; exit 1; }
-        sudo ln -sf /usr/bin/gnuinstall /usr/local/bin/ginstall
-        sudo ln -sf /usr/bin/gnuinstall /usr/local/bin/install
-        install --version | grep GNU || { echo 'GNU install 不可用'; exit 1; }
-        ginstall --version | grep GNU || { echo 'ginstall 非 GNU 版'; exit 1; }
-        # 走一遍 SDK 打包会用到的全部 install 模式，确认功能可用
-        t=$(mktemp -d)
-        install -d -m0755 "$t/a"
-        install -m0600 /dev/null "$t/a/f"
-        install -m0755 /dev/null "$t/a/g"
-        test -f "$t/a/f" && test -f "$t/a/g"
-        rm -rf "$t"
-        command -v install; command -v ginstall
-
     - name: Build Linux amd64 binary
       run: |
         mkdir -p build dist
         CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
           go build -trimpath -ldflags="-s -w" -o build/mtg .
         test -s build/mtg
-        file build/mtg
+        # 直接验 ELF 头，不依赖任何 apt 包
+        [ "$(head -c 4 build/mtg | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] \
+          || { echo '产物不是 ELF'; exit 1; }
+        ls -lh build/mtg
 
-    - name: Inject version from tag
+    - name: Resolve version
       run: |
         VERSION="${GITHUB_REF_NAME#v}"
         if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
@@ -73,43 +50,80 @@ jobs:
           ''|*[!0-9A-Za-z._-]*) echo "版本号含非法字符: $VERSION"; exit 1 ;;
         esac
         echo "PKG_VERSION=${VERSION}" >> "$GITHUB_ENV"
-        sed -i "s/^PKG_VERSION:=.*$/PKG_VERSION:=${VERSION}/" openwrt/Makefile
-        grep '^PKG_VERSION' openwrt/Makefile
+        echo "VERSION=${VERSION}"
 
-    - name: Prepare OpenWrt SDK
+    # 不再使用 OpenWrt SDK：这个包的 Build/Compile 本来就是 true，
+    # SDK 只负责打包。ipk = gzip(tar) 外层，内含 debian-binary、
+    # control.tar.gz、data.tar.gz，与官方 ipkg-build 默认产物格式一致。
+    - name: Build IPK (no SDK)
       run: |
-        wget -q --tries=3 --timeout=30 \
-          https://downloads.openwrt.org/releases/23.05.3/targets/x86/64/openwrt-sdk-23.05.3-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz
-        tar -xf openwrt-sdk-23.05.3-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz
-        mv openwrt-sdk-23.05.3-x86-64_gcc-12.3.0_musl.Linux-x86_64 openwrt-sdk
+        set -eu
+        VERSION="${PKG_VERSION:-1.0.0}"
+        RELEASE=1
+        ARCH=x86_64
+        OUT="mtg_${VERSION}-${RELEASE}_${ARCH}.ipk"
+        W=$(mktemp -d)
+        trap 'rm -rf "$W"' EXIT
 
-        mkdir -p openwrt-sdk/package/mtg
-        cp build/mtg config.toml openwrt/mtg.init openwrt/Makefile openwrt-sdk/package/mtg/
-        cp openwrt/.config.x86 openwrt-sdk/.config
+        mkdir -p "$W/data/usr/bin" "$W/data/etc/mtg" "$W/data/etc/init.d" "$W/control"
 
-        # 清理 Makefile 换行符和隐藏字符
-        dos2unix openwrt-sdk/package/mtg/Makefile
+        # 不用 install：新 runner 上是 uutils 版，行为与 GNU 版有差异
+        cp build/mtg "$W/data/usr/bin/mtg" && chmod 0755 "$W/data/usr/bin/mtg"
+        cp config.toml "$W/data/etc/mtg/config.toml" && chmod 0600 "$W/data/etc/mtg/config.toml"
 
-    - name: Build IPK
-      run: |
-        cd openwrt-sdk
-        # SDK 的 prereq 检查在某些 runner 上会误判 GNU install 而中断打包。
-        # 先手动补齐它检查通过后本应生成的状态：host install 软链 + 戳记文件。
-        # INSTALL_BIN 等宏用的是系统 PATH 里的 install，跳过检查不影响打包。
-        mkdir -p staging_dir/host/bin
-        ln -sf "$(command -v install)" staging_dir/host/bin/install
-        touch staging_dir/host/.prereq-build
-        export PATH=/usr/local/bin:$PATH
-        make FORCE=1 ORIG_PATH="/usr/local/bin:$PATH" defconfig
-        make FORCE=1 ORIG_PATH="/usr/local/bin:$PATH" package/mtg/compile V=s
+        # 原 init 用默认 respawn（3600 5 5，崩 5 次就放弃），改成无限重试
+        sed 's/procd_set_param respawn[[:space:]]*$/procd_set_param respawn 3600 5 0/' \
+          openwrt/mtg.init > "$W/data/etc/init.d/mtg"
+        chmod 0755 "$W/data/etc/init.d/mtg"
+        grep -q 'procd_set_param respawn 3600 5 0' "$W/data/etc/init.d/mtg" \
+          || { echo 'init respawn 替换失败'; exit 1; }
 
-    - name: Collect artifacts
+        SIZE=$(du -sk "$W/data" | cut -f1)
+        printf 'Package: mtg\nVersion: %s-%s\nSection: utils\nArchitecture: %s\nMaintainer: liaodiansm@gmail.com\nLicense: MIT\nInstalled-Size: %s\nDescription: MTProto Proxy with WebSocket tunnel\n' \
+          "$VERSION" "$RELEASE" "$ARCH" "$SIZE" > "$W/control/control"
+
+        printf '/etc/mtg/config.toml\n' > "$W/control/conffiles"
+
+        # restart 而非 start：覆盖安装时旧进程仍持有旧 inode，必须重启才换得上新二进制
+        printf '#!/bin/sh\n[ -n "${IPKG_INSTROOT}" ] && exit 0\n/etc/init.d/mtg enable\n/etc/init.d/mtg restart\nexit 0\n' \
+          > "$W/control/postinst"
+        chmod 0755 "$W/control/postinst"
+
+        ( cd "$W/control" && tar --format=gnu --owner=0 --group=0 --numeric-owner \
+            -czf "$W/control.tar.gz" . )
+        ( cd "$W/data" && tar --format=gnu --owner=0 --group=0 --numeric-owner \
+            -czf "$W/data.tar.gz" . )
+        printf '2.0\n' > "$W/debian-binary"
+
+        mkdir -p dist
+        ( cd "$W" && tar --format=gnu -czf "$GITHUB_WORKSPACE/dist/$OUT" \
+            ./debian-binary ./control.tar.gz ./data.tar.gz )
+
+        echo '=== ipk 自检 ==='
+        tar -tzf "dist/$OUT"
+        mkdir -p "$W/chk"
+        tar -xzf "dist/$OUT" -C "$W/chk"
+        [ "$(cat "$W/chk/debian-binary")" = "2.0" ] || exit 1
+        tar -xzf "$W/chk/control.tar.gz" -C "$W/chk"
+        tar -xzf "$W/chk/data.tar.gz" -C "$W/chk"
+        grep -q '^Package: mtg$' "$W/chk/control" || exit 1
+        grep -q '^Architecture: x86_64$' "$W/chk/control" || exit 1
+        test -x "$W/chk/usr/bin/mtg" || exit 1
+        test -x "$W/chk/etc/init.d/mtg" || exit 1
+        test -f "$W/chk/etc/mtg/config.toml" || exit 1
+        test -f "$W/chk/conffiles" || exit 1
+        test -x "$W/chk/postinst" || exit 1
+        grep -q 'procd_set_param respawn 3600 5 0' "$W/chk/etc/init.d/mtg" || exit 1
+        echo 'ipk 结构与内容校验通过'
+        ls -lh "dist/$OUT"
+
+    - name: Package binary
       run: |
         cp build/mtg dist/mtg-linux-amd64
         cp config.toml dist/
         tar -czf dist/mtg-linux-amd64.tar.gz -C dist mtg-linux-amd64 config.toml
-        find openwrt-sdk/bin -name 'mtg*.ipk' -print -exec cp {} dist/ \;
-        test -n "$(find dist -name 'mtg*.ipk' -print -quit)" || { echo '未生成 ipk，终止'; exit 1; }
+        test -n "$(find dist -name 'mtg*.ipk' -print -quit)" \
+          || { echo '未生成 ipk'; exit 1; }
         ls -lh dist/
 
     - name: Upload artifacts (always)
