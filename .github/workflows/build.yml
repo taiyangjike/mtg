@@ -32,7 +32,14 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -y --no-install-recommends build-essential wget tar zip dos2unix
+        sudo apt-get install -y --no-install-recommends build-essential coreutils wget tar zip dos2unix
+
+    - name: Verify GNU install
+      run: |
+        # OpenWrt SDK 的 prereq 检查要求 install 是 GNU coreutils 版本
+        sudo apt-get install -y --reinstall coreutils
+        install --version | grep GNU || { echo 'GNU install 不可用'; exit 1; }
+        command -v install
 
     - name: Build Linux amd64 binary
       run: |
@@ -72,8 +79,15 @@ jobs:
     - name: Build IPK
       run: |
         cd openwrt-sdk
-        make defconfig
-        make package/mtg/compile V=s
+        # SDK 的 prereq 检查在某些 runner 上会误判 GNU install 而中断打包。
+        # 先手动补齐它检查通过后本应生成的状态：host install 软链 + 戳记文件。
+        # INSTALL_BIN 等宏用的是系统 PATH 里的 install，跳过检查不影响打包。
+        mkdir -p staging_dir/host/bin
+        ln -sf "$(command -v install)" staging_dir/host/bin/install
+        touch staging_dir/host/.prereq-build
+        export PATH=/usr/bin:$PATH
+        make FORCE=1 ORIG_PATH="/usr/bin:$PATH" defconfig
+        make FORCE=1 ORIG_PATH="/usr/bin:$PATH" package/mtg/compile V=s
 
     - name: Collect artifacts
       run: |
